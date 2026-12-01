@@ -8,6 +8,8 @@ Import the `.m18plugin` file in **Extensions**, enable Discord, and select **Aut
 
 **Add Discord page** creates an editable control page. On hosts that support dynamic pages, **Add Discord dynamic page** creates a page that runs the plugin's voice and call interface. Approve management for that page and optionally allow automatic entry. When a call ends, an automatically opened page returns to the ordinary page. A manually opened page returns to the plugin's idle voice controls.
 
+Version 0.3.2 includes 512×512 catalog icons. On hosts that advertise `dynamic_pages_canvas_2x`, the dynamic page renders a 640×384 canvas for the editor preview. Earlier dynamic-page hosts receive the original 320×192 canvas.
+
 ## Build on Windows
 
 Use the x86-64 MSVC Rust toolchain and PowerShell.

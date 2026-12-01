@@ -1,7 +1,7 @@
 {
   "id": "dev.desktopalchemy.discord",
   "name": "Discord",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "api_version": 3,
   "executable": "alchemy-discord.exe",
   "permissions": ["actions.receive", "dynamic_pages", "widgets.write"],

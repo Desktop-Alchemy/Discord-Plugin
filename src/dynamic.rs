@@ -1,4 +1,4 @@
-use crate::page::{render, Canvas, Locale, View};
+use crate::page::{render, Canvas, Locale, View, HD_SCALE};
 use crate::runtime::send;
 use anyhow::Result;
 use serde::Deserialize;
@@ -115,6 +115,7 @@ struct Latest {
 
 pub(crate) struct Pages {
     supported: bool,
+    canvas_scale: u32,
     locale: Locale,
     pages: BTreeMap<PageKey, Target>,
     sequence: u64,
@@ -125,9 +126,10 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
-    pub(crate) fn new(supported: bool) -> Self {
+    pub(crate) fn new(supported: bool, hd_canvas: bool) -> Self {
         Self {
             supported,
+            canvas_scale: if hd_canvas { HD_SCALE } else { 1 },
             locale: Locale::English,
             pages: BTreeMap::new(),
             sequence: 0,
@@ -243,7 +245,7 @@ impl Pages {
             && self.latest.as_ref().is_none_or(|last| view != last.view)
             && self.render_retry_at.is_none_or(|retry_at| now >= retry_at)
         {
-            match render(&view) {
+            match render(&view, self.canvas_scale) {
                 Ok(canvas) => {
                     self.revision += 1;
                     self.latest = Some(Latest {
@@ -293,6 +295,10 @@ impl Pages {
                     && target.retry_frame_at.is_none_or(|retry_at| now >= retry_at)
                 {
                     let presentation = latest.presentation;
+                    let mut frame = json!({ "type": "canvas", "png": latest.canvas.png });
+                    if self.canvas_scale == HD_SCALE {
+                        frame["scale"] = json!(HD_SCALE);
+                    }
                     target.pending_frame = Some((
                         request(
                             &mut self.sequence,
@@ -302,7 +308,7 @@ impl Pages {
                                 "page_id": key.page_id,
                                 "grant_revision": target.assignment.grant_revision,
                                 "revision": presentation.revision,
-                                "frame": { "type": "canvas", "png": latest.canvas.png },
+                                "frame": frame,
                                 "actions": latest.canvas.actions,
                             }),
                         )?,
@@ -387,7 +393,7 @@ mod tests {
 
     #[test]
     fn enter_waits_for_matching_present_acknowledgment_and_stops_after_denial() {
-        let mut pages = Pages::new(true);
+        let mut pages = Pages::new(true, false);
         let now = Instant::now();
         let event = Uuid::new_v4();
         let key = PageKey {
@@ -436,7 +442,7 @@ mod tests {
 
     #[test]
     fn old_frame_or_replaced_grant_cannot_hang_up_a_call() {
-        let mut pages = Pages::new(true);
+        let mut pages = Pages::new(true, false);
         pages.list = Some(Request {
             id: "list-1".into(),
             expires: Instant::now() + REQUEST_TIMEOUT,

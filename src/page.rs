@@ -18,6 +18,7 @@ const ICON_HANG_UP: &[u8] = include_bytes!("../package/icons/phone-disconnect.pn
 
 pub(crate) const WIDTH: u32 = 320;
 pub(crate) const HEIGHT: u32 = 192;
+pub(crate) const HD_SCALE: u32 = 2;
 const CANVAS_LIMIT: usize = 320 * 1024;
 const TILE: u32 = 64;
 const FONT: &str = "Microsoft YaHei UI,Microsoft YaHei,Segoe UI,Arial,sans-serif";
@@ -81,7 +82,7 @@ pub(crate) struct View {
     pub peer: Option<Peer>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct Action {
     key: u8,
     action_id: &'static str,
@@ -92,7 +93,7 @@ pub(crate) struct Canvas {
     pub actions: Vec<Action>,
 }
 
-pub(crate) fn render(view: &View) -> Result<Canvas> {
+pub(crate) fn render(view: &View, scale: u32) -> Result<Canvas> {
     let mut artwork = Artwork::new();
     let labels = view.locale;
     artwork.card(1, "#5865f2");
@@ -176,7 +177,7 @@ pub(crate) fn render(view: &View) -> Result<Canvas> {
         artwork.control(14, "deafen", audio, audio_label, "#343a5b");
     }
 
-    artwork.finish()
+    artwork.finish(scale)
 }
 
 struct Artwork {
@@ -257,7 +258,7 @@ impl Artwork {
         self.actions.push(Action { key, action_id });
     }
 
-    fn finish(mut self) -> Result<Canvas> {
+    fn finish(mut self, scale: u32) -> Result<Canvas> {
         static OPTIONS: OnceLock<resvg::usvg::Options<'static>> = OnceLock::new();
         let options = OPTIONS.get_or_init(|| {
             let mut options = resvg::usvg::Options::default();
@@ -266,11 +267,12 @@ impl Artwork {
         });
         self.svg.push_str("</svg>");
         let tree = resvg::usvg::Tree::from_str(&self.svg, options)?;
-        let mut pixels = resvg::tiny_skia::Pixmap::new(WIDTH, HEIGHT)
+        let mut pixels = resvg::tiny_skia::Pixmap::new(WIDTH * scale, HEIGHT * scale)
             .context("Could not allocate Discord canvas")?;
+        let scale = scale as f32;
         resvg::render(
             &tree,
-            resvg::tiny_skia::Transform::identity(),
+            resvg::tiny_skia::Transform::from_scale(scale, scale),
             &mut pixels.as_mut(),
         );
         let png = pixels.encode_png()?;
@@ -302,7 +304,7 @@ mod tests {
             }),
             peer: None,
         };
-        let idle = render(&view).unwrap();
+        let idle = render(&view, 1).unwrap();
         assert!(idle
             .actions
             .iter()
@@ -313,7 +315,7 @@ mod tests {
             avatar: None,
             left: false,
         });
-        let active = render(&view).unwrap();
+        let active = render(&view, 1).unwrap();
         assert!(active
             .actions
             .iter()
@@ -324,5 +326,13 @@ mod tests {
         let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (320, 192));
         assert_ne!(idle.png, active.png);
+
+        let hd = render(&view, HD_SCALE).unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&hd.png)
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (640, 384));
+        assert_eq!(hd.actions, active.actions);
     }
 }

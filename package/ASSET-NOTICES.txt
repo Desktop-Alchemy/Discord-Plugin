@@ -4,4 +4,5 @@ Discord and Clyde are trademarks of Discord Inc.
 https://discord.com/branding
 
 The action glyphs use Phosphor Icons, Bold weight, from @phosphor-icons/vue.
+All catalog PNGs are rendered from vector artwork at 512 × 512 pixels.
 See LICENSE-PHOSPHOR-MIT.txt for the license.

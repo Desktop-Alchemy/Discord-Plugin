@@ -115,7 +115,11 @@ pub async fn run() -> Result<()> {
         "The host does not support Discord action bindings"
     );
     reply(&hello, json!({"apiVersion": 3}))?;
-    let mut pages = Pages::new(hello["params"]["capabilities"]["dynamic_pages_v1"] == true);
+    let capabilities = &hello["params"]["capabilities"];
+    let mut pages = Pages::new(
+        capabilities["dynamic_pages_v1"] == true,
+        capabilities["dynamic_pages_canvas_2x"] == true,
+    );
     let mut calls = Calls::default();
     let mut rebind_call = false;
 
