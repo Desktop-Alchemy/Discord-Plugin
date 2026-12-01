@@ -1,0 +1,26 @@
+name: Windows plugin
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Rust toolchain
+        run: rustup override set stable-x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Package
+        run: ./scripts/pack.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: discord-plugin-windows-x64
+          path: output/*.m18plugin
+          if-no-files-found: error

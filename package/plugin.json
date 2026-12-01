@@ -1,0 +1,257 @@
+{
+  "id": "dev.desktopalchemy.discord",
+  "name": "Discord",
+  "version": "0.3.1",
+  "api_version": 3,
+  "executable": "alchemy-discord.exe",
+  "permissions": ["actions.receive", "dynamic_pages", "widgets.write"],
+  "connection_controls": true,
+  "dynamic_pages": [
+    {
+      "id": "discord",
+      "name": "Discord",
+      "adapter_ids": ["mirabox.m18"],
+      "auto_enter_description": "Show the Discord page after a private one-to-one call connects."
+    }
+  ],
+  "actions": [
+    {
+      "id": "mute",
+      "name": "Toggle microphone mute",
+      "localized_names": { "zh-CN": "切换麦克风静音" }
+    },
+    {
+      "id": "ptt",
+      "name": "Push to talk",
+      "localized_names": { "zh-CN": "按住说话" },
+      "hold": true
+    },
+    {
+      "id": "deafen",
+      "name": "Toggle deafen",
+      "localized_names": { "zh-CN": "切换关闭收听" }
+    },
+    {
+      "id": "hang_up",
+      "name": "Hang up active private call",
+      "dynamic_only": true
+    }
+  ],
+  "icons": [
+    {
+      "id": "call-avatar",
+      "name": "Call participant",
+      "path": "icons/call-avatar.png"
+    },
+    {
+      "id": "discord-logo-white",
+      "name": "Discord Clyde (official, white)",
+      "path": "icons/discord-logo-white.png"
+    },
+    {
+      "id": "discord-logo",
+      "name": "Discord Clyde (official, blurple)",
+      "path": "icons/discord-logo.png"
+    },
+    {
+      "id": "microphone",
+      "name": "Microphone",
+      "path": "icons/microphone.png"
+    },
+    {
+      "id": "microphone-muted",
+      "name": "Microphone muted",
+      "path": "icons/microphone-muted.png"
+    },
+    {
+      "id": "push-to-talk",
+      "name": "Push to talk",
+      "path": "icons/push-to-talk.png"
+    },
+    {
+      "id": "headphones",
+      "name": "Headphones",
+      "path": "icons/headphones.png"
+    },
+    {
+      "id": "deafen",
+      "name": "Deafen",
+      "path": "icons/deafen.png"
+    },
+    {
+      "id": "phone",
+      "name": "Call",
+      "path": "icons/phone.png"
+    },
+    {
+      "id": "phone-disconnect",
+      "name": "End call",
+      "path": "icons/phone-disconnect.png"
+    },
+    {
+      "id": "screen-share",
+      "name": "Share screen",
+      "path": "icons/screen-share.png"
+    },
+    {
+      "id": "screen",
+      "name": "Display",
+      "path": "icons/screen.png"
+    },
+    {
+      "id": "camera",
+      "name": "Camera on",
+      "path": "icons/camera.png"
+    },
+    {
+      "id": "camera-off",
+      "name": "Camera off",
+      "path": "icons/camera-off.png"
+    },
+    {
+      "id": "text-channel",
+      "name": "Text channel",
+      "path": "icons/text-channel.png"
+    },
+    {
+      "id": "voice-channel",
+      "name": "Voice channel",
+      "path": "icons/voice-channel.png"
+    },
+    {
+      "id": "notifications",
+      "name": "Notifications",
+      "path": "icons/notifications.png"
+    },
+    {
+      "id": "notifications-muted",
+      "name": "Notifications muted",
+      "path": "icons/notifications-muted.png"
+    },
+    {
+      "id": "volume",
+      "name": "Volume",
+      "path": "icons/volume.png"
+    },
+    {
+      "id": "audio-devices",
+      "name": "Audio settings",
+      "path": "icons/audio-devices.png"
+    },
+    {
+      "id": "member-volume",
+      "name": "Member volume",
+      "path": "icons/member-volume.png"
+    },
+    {
+      "id": "soundboard",
+      "name": "Soundboard",
+      "path": "icons/soundboard.png"
+    },
+    {
+      "id": "connection",
+      "name": "Connection",
+      "path": "icons/connection.png"
+    },
+    {
+      "id": "voice-mode",
+      "name": "Voice input mode",
+      "path": "icons/voice-mode.png"
+    }
+  ],
+  "widgets": [
+    {
+      "id": "connection",
+      "name": "Discord connection",
+      "default_style": {
+        "foreground": "#C5CCFF",
+        "background": "#151A28",
+        "accent": "#A5B1FF",
+        "show_progress": false
+      }
+    },
+    {
+      "id": "mute",
+      "name": "Microphone status",
+      "default_style": {
+        "foreground": "#E8ECF7",
+        "background": "#151A28",
+        "accent": "#A5B1FF",
+        "show_progress": false
+      }
+    },
+    {
+      "id": "ptt",
+      "name": "Push to talk status",
+      "default_style": {
+        "foreground": "#C5CCFF",
+        "background": "#151A28",
+        "accent": "#A5B1FF",
+        "show_progress": false
+      }
+    },
+    {
+      "id": "deafen",
+      "name": "Output status",
+      "default_style": {
+        "foreground": "#E8ECF7",
+        "background": "#151A28",
+        "accent": "#A5B1FF",
+        "show_progress": false
+      }
+    }
+  ],
+  "default_page": {
+    "name": "Discord",
+    "adapter_id": "mirabox.m18",
+    "keys": [
+      {
+        "key": 2,
+        "icon_id": "discord-logo-white",
+        "background": "#151A28"
+      },
+      {
+        "key": 3,
+        "label": "DISCORD",
+        "widget_id": "connection",
+        "background": "#151A28"
+      },
+      {
+        "key": 7,
+        "icon_id": "microphone",
+        "action_id": "mute",
+        "background": "#151A28"
+      },
+      {
+        "key": 8,
+        "icon_id": "push-to-talk",
+        "action_id": "ptt",
+        "background": "#151A28"
+      },
+      {
+        "key": 9,
+        "icon_id": "headphones",
+        "action_id": "deafen",
+        "background": "#151A28"
+      },
+      {
+        "key": 12,
+        "label": "MIC",
+        "widget_id": "mute",
+        "background": "#151A28"
+      },
+      {
+        "key": 13,
+        "label": "PUSH TO TALK",
+        "widget_id": "ptt",
+        "background": "#151A28"
+      },
+      {
+        "key": 14,
+        "label": "OUTPUT",
+        "widget_id": "deafen",
+        "background": "#151A28"
+      }
+    ]
+  }
+}

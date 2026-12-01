@@ -1,0 +1,7 @@
+The white and blurple Clyde symbols in this package come from the official
+Discord Brand Assets and identify the Discord integration.
+Discord and Clyde are trademarks of Discord Inc.
+https://discord.com/branding
+
+The action glyphs use Phosphor Icons, Bold weight, from @phosphor-icons/vue.
+See LICENSE-PHOSPHOR-MIT.txt for the license.
