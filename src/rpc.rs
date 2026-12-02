@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
@@ -16,13 +16,32 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub const VOICE_SCOPES: [&str; 3] = ["rpc", "rpc.voice.read", "rpc.voice.write"];
+pub const NOTIFICATION_SCOPE: &str = "rpc.notifications.read";
+pub const INCOMING_VOICE_SCOPES: [&str; 4] = [
+    "rpc",
+    "rpc.voice.read",
+    "rpc.voice.write",
+    NOTIFICATION_SCOPE,
+];
 const VOICE_SETTINGS_UPDATE: &str = "VOICE_SETTINGS_UPDATE";
+const VOICE_CHANNEL_SELECT: &str = "VOICE_CHANNEL_SELECT";
+const NOTIFICATION_CREATE: &str = "NOTIFICATION_CREATE";
+const MESSAGE_UPDATE: &str = "MESSAGE_UPDATE";
+const OBSERVATION_LIMIT: usize = 64;
+
+fn is_snowflake(id: &str) -> bool {
+    id.len() <= 20
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && id.parse::<u64>().is_ok_and(|id| id != 0)
+}
 
 pub struct Rpc<Stream> {
     stream: Stream,
     channel: Option<String>,
     channel_generation: u64,
     received: zeroize::Zeroizing<Vec<u8>>,
+    notification_observations: Option<NotificationObservations>,
+    incoming: Option<IncomingNotifications>,
 }
 
 #[derive(Deserialize)]
@@ -34,11 +53,214 @@ struct Message {
     data: Value,
 }
 
+struct IncomingNotifications {
+    account: String,
+    pending: VecDeque<IncomingCall>,
+}
+
+pub struct IncomingCall {
+    pub channel: String,
+    pub message: String,
+    pub author: AuthenticatedUser,
+    pub received_at: Instant,
+}
+
+impl IncomingCall {
+    fn parse(data: &Value, account: &str, received_at: Instant) -> Option<Self> {
+        let message = &data["message"];
+        if message["type"] != 3
+            || !message["guild_id"].is_null()
+            || !message["call"]["ended_timestamp"].is_null()
+            || message["author"]["bot"] == true
+        {
+            return None;
+        }
+        let channel = data["channel_id"]
+            .as_str()
+            .or_else(|| message["channel_id"].as_str())?;
+        if message["channel_id"]
+            .as_str()
+            .is_some_and(|inner| inner != channel)
+            || !is_snowflake(channel)
+        {
+            return None;
+        }
+        let id = message["id"].as_str().filter(|id| is_snowflake(id))?;
+        let author: AuthenticatedUser = serde_json::from_value(message["author"].clone()).ok()?;
+        if !is_snowflake(&author.id) || author.id == account {
+            return None;
+        }
+        Some(Self {
+            channel: channel.into(),
+            message: id.into(),
+            author,
+            received_at,
+        })
+    }
+}
+
+pub enum SessionUpdate {
+    Voice(VoiceSettings),
+    Incoming(IncomingCall),
+}
+
+struct NotificationObservations {
+    account: String,
+    start: Instant,
+    pending: VecDeque<Observation>,
+    latest_call: Option<CallCandidate>,
+    probed_channel: Option<String>,
+}
+
+struct CallCandidate {
+    channel: String,
+    message: String,
+    author: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Observation {
+    pub elapsed: Duration,
+    pub event: ObservedEvent,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ObservedEvent {
+    VoiceChannelSelect {
+        channel_id_present: bool,
+    },
+    CallMessageUpdate {
+        call_present: bool,
+        call_end_field_present: bool,
+        call_end_time_present: bool,
+    },
+    NotificationCreate {
+        channel_id_present: bool,
+        title_present: bool,
+        body_present: bool,
+        message_present: bool,
+        message_kind: MessageKind,
+        message_id_present: bool,
+        author_id_present: bool,
+        author_is_self: Option<bool>,
+        author_name_present: bool,
+        avatar_present: bool,
+        call_present: bool,
+        participants_present: bool,
+        call_end_field_present: bool,
+        call_end_time_present: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CallChannelSnapshot {
+    pub private_channel: bool,
+    pub messages_present: bool,
+    pub call_message_present: bool,
+    pub call_end_time_present: bool,
+    pub caller_in_voice: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    Call,
+    Other,
+    Unknown,
+}
+
+impl NotificationObservations {
+    fn capture(&mut self, message: &Message) -> Result<()> {
+        if message.nonce.is_some() || message.cmd.as_deref() != Some("DISPATCH") {
+            return Ok(());
+        }
+        let data = &message.data;
+        let event = match message.evt.as_deref() {
+            Some(VOICE_CHANNEL_SELECT) => ObservedEvent::VoiceChannelSelect {
+                channel_id_present: data["channel_id"].is_string(),
+            },
+            Some(NOTIFICATION_CREATE) => {
+                let entry = &data["message"];
+                let author = &entry["author"];
+                let author_id = author["id"].as_str();
+                let call = &entry["call"];
+                let message_kind = match entry["type"].as_u64() {
+                    Some(3) => MessageKind::Call,
+                    Some(_) => MessageKind::Other,
+                    None => MessageKind::Unknown,
+                };
+                let author_is_self = author_id.map(|id| id == self.account);
+                if let Some(call) = IncomingCall::parse(data, &self.account, Instant::now()) {
+                    self.latest_call = Some(CallCandidate {
+                        channel: call.channel,
+                        message: call.message,
+                        author: call.author.id,
+                    });
+                }
+                ObservedEvent::NotificationCreate {
+                    channel_id_present: data["channel_id"].is_string()
+                        || entry["channel_id"].is_string(),
+                    title_present: data["title"].is_string(),
+                    body_present: data["body"].is_string(),
+                    message_present: entry.is_object(),
+                    message_kind,
+                    message_id_present: entry["id"].is_string(),
+                    author_id_present: author_id.is_some(),
+                    author_is_self,
+                    author_name_present: author["global_name"].is_string()
+                        || author["username"].is_string(),
+                    avatar_present: author["avatar"].is_string() || data["icon_url"].is_string(),
+                    call_present: call.is_object(),
+                    participants_present: call["participants"].is_array(),
+                    call_end_field_present: call.get("ended_timestamp").is_some(),
+                    call_end_time_present: call["ended_timestamp"].is_string(),
+                }
+            }
+            Some(MESSAGE_UPDATE) => {
+                let entry = &data["message"];
+                if !self.latest_call.as_ref().is_some_and(|call| {
+                    data["channel_id"]
+                        .as_str()
+                        .or_else(|| entry["channel_id"].as_str())
+                        == Some(call.channel.as_str())
+                        && entry["id"].as_str() == Some(call.message.as_str())
+                }) {
+                    return Ok(());
+                }
+                let call = &entry["call"];
+                ObservedEvent::CallMessageUpdate {
+                    call_present: call.is_object(),
+                    call_end_field_present: call.get("ended_timestamp").is_some(),
+                    call_end_time_present: call["ended_timestamp"].is_string(),
+                }
+            }
+            _ => return Ok(()),
+        };
+        anyhow::ensure!(
+            self.pending.len() < OBSERVATION_LIMIT,
+            "Discord notification observation queue overflowed"
+        );
+        self.pending.push_back(Observation {
+            elapsed: self.start.elapsed(),
+            event,
+        });
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, PartialEq, Eq)]
 pub struct VoiceSettings {
     pub mute: bool,
     pub deaf: bool,
     mode: VoiceMode,
+}
+
+#[derive(Deserialize)]
+pub struct AuthenticatedUser {
+    pub id: String,
+    pub username: Option<String>,
+    pub global_name: Option<String>,
+    pub discriminator: Option<String>,
+    pub avatar: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -50,6 +272,10 @@ struct VoiceMode {
 impl VoiceSettings {
     pub fn is_push_to_talk(&self) -> bool {
         self.mode.kind == "PUSH_TO_TALK"
+    }
+
+    pub fn is_voice_activity(&self) -> bool {
+        self.mode.kind == "VOICE_ACTIVITY"
     }
 }
 
@@ -64,6 +290,14 @@ struct AuthorizationRequest<'a> {
 
 #[cfg(windows)]
 impl Rpc<tokio::net::windows::named_pipe::NamedPipeClient> {
+    pub fn desktop_process_id(&self) -> Option<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+        let mut pid = 0;
+        let ok = unsafe { GetNamedPipeServerProcessId(self.stream.as_raw_handle(), &mut pid) };
+        (ok != 0 && pid != 0).then_some(pid)
+    }
+
     pub fn open() -> Result<Self> {
         use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -90,6 +324,8 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Rpc<Stream> {
             channel: None,
             channel_generation: 0,
             received: Default::default(),
+            notification_observations: None,
+            incoming: None,
         }
     }
     pub async fn handshake(&mut self, client_id: &str) -> Result<()> {
@@ -132,7 +368,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Rpc<Stream> {
         }
     }
 
-    pub async fn authenticate(&mut self, access_token: &str) -> Result<Option<String>> {
+    pub async fn authenticate(&mut self, access_token: &str) -> Result<Option<AuthenticatedUser>> {
         #[derive(Serialize)]
         struct Credentials<'a> {
             access_token: &'a str,
@@ -145,17 +381,152 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Rpc<Stream> {
                 REQUEST_TIMEOUT,
             )
             .await?;
-        Ok(data["user"]["id"].as_str().map(str::to_owned))
+        let user: Option<AuthenticatedUser> = serde_json::from_value(data["user"].clone()).ok();
+        Ok(user.filter(|user| !user.id.is_empty()))
     }
 
     pub async fn subscribe_channel_selection(&mut self) -> Result<()> {
         self.request(
             "SUBSCRIBE",
-            Some("VOICE_CHANNEL_SELECT"),
+            Some(VOICE_CHANNEL_SELECT),
             None::<()>,
             Duration::from_secs(1),
         )
         .await?;
+        Ok(())
+    }
+
+    pub async fn begin_notification_observation(&mut self, account: String) -> Result<Instant> {
+        let start = Instant::now();
+        self.notification_observations = Some(NotificationObservations {
+            account,
+            start,
+            pending: VecDeque::new(),
+            latest_call: None,
+            probed_channel: None,
+        });
+        let result = self
+            .request(
+                "SUBSCRIBE",
+                Some(NOTIFICATION_CREATE),
+                None::<()>,
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        if result.is_err() {
+            self.notification_observations = None;
+        }
+        result.context("Discord did not confirm the NOTIFICATION_CREATE subscription")?;
+        Ok(start)
+    }
+
+    pub async fn next_notification_observation(&mut self) -> Result<Observation> {
+        loop {
+            let observations = self
+                .notification_observations
+                .as_mut()
+                .context("Discord notification observation is not active")?;
+            if let Some(observation) = observations.pending.pop_front() {
+                return Ok(observation);
+            }
+            let message = self.read_message().await?;
+            if message.nonce.is_none() {
+                check_error(&message)?;
+            }
+        }
+    }
+
+    pub async fn subscribe_call_updates(&mut self) -> Option<Result<()>> {
+        let observations = self.notification_observations.as_mut()?;
+        let call = observations.latest_call.as_ref()?;
+        if observations.probed_channel.is_some() {
+            return None;
+        }
+        // Keep the diagnostic to one controlled DM. Only matched call updates reach the output.
+        let channel = call.channel.clone();
+        observations.probed_channel = Some(channel.clone());
+        let result = self
+            .request(
+                "SUBSCRIBE",
+                Some(MESSAGE_UPDATE),
+                Some(json!({"channel_id": channel})),
+                Duration::from_secs(2),
+            )
+            .await
+            .map(|_| ());
+        Some(result)
+    }
+
+    pub async fn sample_call_channel(&mut self) -> Result<Option<CallChannelSnapshot>> {
+        let Some(call) = self
+            .notification_observations
+            .as_ref()
+            .and_then(|observations| observations.latest_call.as_ref())
+        else {
+            return Ok(None);
+        };
+        let message_id = call.message.clone();
+        let author_id = call.author.clone();
+        let channel = call.channel.clone();
+        let data = self.get_channel(&channel, Duration::from_secs(1)).await?;
+        let messages = data["messages"].as_array();
+        let call_message = messages
+            .and_then(|messages| messages.iter().find(|message| message["id"] == message_id));
+        let caller_in_voice = data["voice_states"]
+            .as_array()
+            .map(|states| states.iter().any(|state| state["user"]["id"] == author_id));
+        Ok(Some(CallChannelSnapshot {
+            private_channel: data["type"] == 1,
+            messages_present: messages.is_some(),
+            call_message_present: call_message.is_some(),
+            call_end_time_present: call_message
+                .is_some_and(|message| message["call"]["ended_timestamp"].is_string()),
+            caller_in_voice,
+        }))
+    }
+
+    async fn get_channel(&mut self, channel: &str, deadline: Duration) -> Result<Value> {
+        self.request(
+            "GET_CHANNEL",
+            None,
+            Some(json!({"channel_id": channel})),
+            deadline,
+        )
+        .await
+    }
+
+    pub async fn confirm_incoming_call(
+        &mut self,
+        call: &IncomingCall,
+        deadline: Duration,
+    ) -> Result<bool> {
+        let data = self.get_channel(&call.channel, deadline).await?;
+        Ok(data["id"] == call.channel
+            && data["type"] == 1
+            && data["voice_states"].as_array().is_some_and(|states| {
+                states
+                    .iter()
+                    .any(|state| state["user"]["id"] == call.author.id)
+            }))
+    }
+
+    pub async fn subscribe_incoming_calls(&mut self, account: &str) -> Result<()> {
+        self.incoming = Some(IncomingNotifications {
+            account: account.into(),
+            pending: VecDeque::new(),
+        });
+        let result = self
+            .request(
+                "SUBSCRIBE",
+                Some(NOTIFICATION_CREATE),
+                None::<()>,
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        if result.is_err() {
+            self.incoming = None;
+        }
+        result.context("Discord did not confirm the incoming-call notification subscription")?;
         Ok(())
     }
 
@@ -179,6 +550,24 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Rpc<Stream> {
             Duration::from_secs(3),
         )
         .await?;
+        Ok(())
+    }
+
+    pub async fn join_private_call(&mut self, channel: &str) -> Result<()> {
+        anyhow::ensure!(is_snowflake(channel), "Invalid Discord call channel");
+        let selected = self
+            .request(
+                "SELECT_VOICE_CHANNEL",
+                None,
+                Some(json!({"channel_id":channel, "navigate":false})),
+                Duration::from_secs(3),
+            )
+            .await?;
+        anyhow::ensure!(
+            selected["id"] == channel && selected["type"] == 1,
+            "Discord did not confirm joining the private call"
+        );
+        self.observe_channel(Some(channel));
         Ok(())
     }
 
@@ -274,11 +663,26 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Rpc<Stream> {
 
     pub async fn next_voice_update(&mut self) -> Result<VoiceSettings> {
         loop {
+            if let SessionUpdate::Voice(settings) = self.next_session_update().await? {
+                return Ok(settings);
+            }
+        }
+    }
+
+    pub async fn next_session_update(&mut self) -> Result<SessionUpdate> {
+        loop {
+            if let Some(call) = self
+                .incoming
+                .as_mut()
+                .and_then(|incoming| incoming.pending.pop_front())
+            {
+                return Ok(SessionUpdate::Incoming(call));
+            }
             let message = self.read_message().await?;
             if message.nonce.is_none() {
                 check_error(&message)?;
                 if message.evt.as_deref() == Some(VOICE_SETTINGS_UPDATE) {
-                    return parse_voice_settings(message.data);
+                    return Ok(SessionUpdate::Voice(parse_voice_settings(message.data)?));
                 }
             }
         }
@@ -364,9 +768,29 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> Rpc<Stream> {
                     let message: Message = serde_json::from_slice(&data)
                         .map_err(|_| anyhow!("Discord sent an invalid IPC message"))?;
                     if message.nonce.is_none()
-                        && message.evt.as_deref() == Some("VOICE_CHANNEL_SELECT")
+                        && message.evt.as_deref() == Some(VOICE_CHANNEL_SELECT)
                     {
                         self.observe_channel(message.data["channel_id"].as_str());
+                    }
+                    if let Some(observations) = &mut self.notification_observations {
+                        observations.capture(&message)?;
+                    }
+                    if message.nonce.is_none()
+                        && message.cmd.as_deref() == Some("DISPATCH")
+                        && message.evt.as_deref() == Some(NOTIFICATION_CREATE)
+                    {
+                        if let Some(incoming) = &mut self.incoming {
+                            if let Some(call) = IncomingCall::parse(
+                                &message.data,
+                                &incoming.account,
+                                Instant::now(),
+                            ) {
+                                if incoming.pending.len() == OBSERVATION_LIMIT {
+                                    incoming.pending.pop_front();
+                                }
+                                incoming.pending.push_back(call);
+                            }
+                        }
                     }
                     return Ok(message);
                 }
@@ -624,6 +1048,351 @@ mod tests {
         assert_eq!(client.channel_generation(), before_redial + 2);
         client.leave_selected_channel().await.unwrap();
         assert!(client.selected_channel(wait).await.unwrap().is_null());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticate_retains_optional_display_profile_fields() {
+        let (transport, server) = tokio::io::duplex(1024);
+        let mut client = Rpc::new(transport);
+        let server = tokio::spawn(async move {
+            let mut server = Rpc::new(server);
+            for user in [
+                json!({"id":"42","username":"account","global_name":"Profile Name","avatar":"hash"}),
+                json!({"id":"42","username":"account","discriminator":"0","avatar":null}),
+            ] {
+                let (_, data) = read_frame(&mut server.stream).await;
+                let request: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(request["cmd"], "AUTHENTICATE");
+                server
+                    .send_json(
+                        FRAME,
+                        &json!({
+                            "cmd": "AUTHENTICATE", "nonce": request["nonce"], "data": {"user":user},
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let user = client.authenticate("test-token").await.unwrap().unwrap();
+        assert_eq!(user.id, "42");
+        assert_eq!(user.username.as_deref(), Some("account"));
+        assert_eq!(user.global_name.as_deref(), Some("Profile Name"));
+        assert_eq!(user.avatar.as_deref(), Some("hash"));
+        let user = client.authenticate("test-token").await.unwrap().unwrap();
+        assert_eq!(user.discriminator.as_deref(), Some("0"));
+        assert!(user.global_name.is_none());
+        assert!(user.avatar.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incoming_dispatches_survive_requests_and_require_a_live_private_caller() {
+        let (transport, server) = tokio::io::duplex(4096);
+        let mut client = Rpc::new(transport);
+        let server = tokio::spawn(async move {
+            let mut server = Rpc::new(server);
+            let (_, data) = read_frame(&mut server.stream).await;
+            let request: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(request["evt"], NOTIFICATION_CREATE);
+            let incoming = json!({
+                "channel_id":"451","message":{"id":"452","type":3,
+                "author":{"id":"221","global_name":"Caller"}}
+            });
+            let mut normal_dm = incoming.clone();
+            normal_dm["message"]["type"] = json!(0);
+            let mut outgoing = incoming.clone();
+            outgoing["message"]["author"]["id"] = json!("220");
+            let mut ended = incoming.clone();
+            ended["message"]["call"] = json!({"ended_timestamp":"ended"});
+            for data in [normal_dm, outgoing, ended, incoming] {
+                server
+                    .send_json(
+                        FRAME,
+                        &json!({
+                            "cmd":"DISPATCH","evt":NOTIFICATION_CREATE,"data":data
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            server
+                .send_json(
+                    FRAME,
+                    &json!({
+                        "cmd":"SUBSCRIBE","nonce":request["nonce"]
+                    }),
+                )
+                .await
+                .unwrap();
+            for (group, caller_present) in [(true, true), (false, true), (false, false)] {
+                let (_, data) = read_frame(&mut server.stream).await;
+                let request: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(request["cmd"], "GET_CHANNEL");
+                assert_eq!(request["args"]["channel_id"], "451");
+                let states = if caller_present {
+                    json!([{"user":{"id":"221"}}])
+                } else {
+                    json!([])
+                };
+                server.send_json(FRAME, &json!({
+                    "cmd":"GET_CHANNEL","nonce":request["nonce"],
+                    "data":{"id":"451","type":if group { 3 } else { 1 },"voice_states":states},
+                })).await.unwrap();
+            }
+            let (_, data) = read_frame(&mut server.stream).await;
+            let request: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(request["cmd"], "SELECT_VOICE_CHANNEL");
+            assert_eq!(
+                request["args"],
+                json!({"channel_id":"451","navigate":false})
+            );
+            server.send_json(FRAME, &json!({
+                "cmd":"SELECT_VOICE_CHANNEL", "nonce":request["nonce"], "data":{"id":"451","type":1}
+            })).await.unwrap();
+        });
+        client.subscribe_incoming_calls("220").await.unwrap();
+        let SessionUpdate::Incoming(call) = client.next_session_update().await.unwrap() else {
+            panic!("expected the incoming call");
+        };
+        assert_eq!(call.message, "452");
+        assert_eq!(call.author.global_name.as_deref(), Some("Caller"));
+        assert!(client.incoming.as_ref().unwrap().pending.is_empty());
+        for expected in [false, true, false] {
+            assert_eq!(
+                client
+                    .confirm_incoming_call(&call, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        client.join_private_call(&call.channel).await.unwrap();
+        assert_eq!(client.channel_generation(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notification_observation_retains_events_between_replies_and_omits_private_values() {
+        let (transport, server) = tokio::io::duplex(4096);
+        let mut client = Rpc::new(transport);
+        let server = tokio::spawn(async move {
+            let mut server = Rpc::new(server);
+            for (event, before_reply) in [
+                (
+                    NOTIFICATION_CREATE,
+                    json!({
+                        "channel_id": "sensitive-channel",
+                        "title": "sensitive-title",
+                        "body": "sensitive-body",
+                        "icon_url": "https://example.com/sensitive-avatar",
+                        "message": {
+                            "id": "sensitive-message",
+                            "type": 3,
+                            "author": {"id":"sensitive-peer","username":"sensitive-name"},
+                            "call": {"participants":["sensitive-peer"],"ended_timestamp":null}
+                        }
+                    }),
+                ),
+                (
+                    VOICE_CHANNEL_SELECT,
+                    json!({"channel_id":"sensitive-channel"}),
+                ),
+            ] {
+                let (_, data) = read_frame(&mut server.stream).await;
+                let request: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(request["cmd"], "SUBSCRIBE");
+                assert_eq!(request["evt"], event);
+                assert!(request.get("args").is_none());
+                server
+                    .send_json(
+                        FRAME,
+                        &json!({
+                            "cmd":"DISPATCH", "evt":event, "data":before_reply
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                server
+                    .send_json(
+                        FRAME,
+                        &json!({
+                            "cmd":"SUBSCRIBE", "evt":event, "nonce":request["nonce"]
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for (kind, end) in [(0, Value::Null), (3, json!("sensitive-timestamp"))] {
+                server.send_json(FRAME, &json!({
+                    "cmd":"DISPATCH", "evt":NOTIFICATION_CREATE, "data":{
+                        "message":{"type":kind,"author":{"id":"self-test"},"call":{"ended_timestamp":end}}
+                    }
+                })).await.unwrap();
+            }
+        });
+
+        client
+            .begin_notification_observation("self-test".into())
+            .await
+            .unwrap();
+        client.subscribe_channel_selection().await.unwrap();
+        let call = client.next_notification_observation().await.unwrap();
+        assert!(matches!(
+            call.event,
+            ObservedEvent::NotificationCreate {
+                message_kind: MessageKind::Call,
+                author_is_self: Some(false),
+                call_end_field_present: true,
+                call_end_time_present: false,
+                channel_id_present: true,
+                ..
+            }
+        ));
+        assert!(!format!("{call:?}").contains("sensitive-"));
+        let channel = client.next_notification_observation().await.unwrap();
+        assert!(matches!(
+            channel.event,
+            ObservedEvent::VoiceChannelSelect {
+                channel_id_present: true
+            }
+        ));
+        assert!(channel.elapsed >= call.elapsed);
+        assert!(matches!(
+            client.next_notification_observation().await.unwrap().event,
+            ObservedEvent::NotificationCreate {
+                message_kind: MessageKind::Other,
+                author_is_self: Some(true),
+                ..
+            }
+        ));
+        assert!(matches!(
+            client.next_notification_observation().await.unwrap().event,
+            ObservedEvent::NotificationCreate {
+                message_kind: MessageKind::Call,
+                call_end_time_present: true,
+                ..
+            }
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notification_subscription_rejection_is_reported_and_ends_observation() {
+        let (transport, server) = tokio::io::duplex(1024);
+        let mut client = Rpc::new(transport);
+        let server = tokio::spawn(async move {
+            let mut server = Rpc::new(server);
+            let (_, data) = read_frame(&mut server.stream).await;
+            let request: Value = serde_json::from_slice(&data).unwrap();
+            server
+                .send_json(
+                    FRAME,
+                    &json!({
+                        "cmd":"SUBSCRIBE", "evt":"ERROR", "nonce":request["nonce"],
+                        "data":{"code":4006,"message":"private payload"}
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+        let error = client
+            .begin_notification_observation("self-test".into())
+            .await
+            .unwrap_err();
+        let report = format!("{error:#}");
+        assert!(report.contains("NOTIFICATION_CREATE"));
+        assert!(report.contains("4006"));
+        assert!(!report.contains("private payload"));
+        assert!(client.next_notification_observation().await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_lifecycle_probe_only_reports_updates_to_the_notified_call() {
+        let (transport, server) = tokio::io::duplex(2048);
+        let mut client = Rpc::new(transport);
+        let server = tokio::spawn(async move {
+            let mut server = Rpc::new(server);
+            for (command, event, response) in [
+                ("SUBSCRIBE", Some(NOTIFICATION_CREATE), Value::Null),
+                ("SUBSCRIBE", Some(MESSAGE_UPDATE), Value::Null),
+                (
+                    "GET_CHANNEL",
+                    None,
+                    json!({
+                        "type":1,
+                        "messages":[{"id":"452","call":{"ended_timestamp":"test-timestamp"}}],
+                        "voice_states":[{"user":{"id":"221"}}]
+                    }),
+                ),
+            ] {
+                let (_, data) = read_frame(&mut server.stream).await;
+                let request: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(request["cmd"], command);
+                assert_eq!(request["evt"].as_str(), event);
+                if event != Some(NOTIFICATION_CREATE) {
+                    assert_eq!(request["args"]["channel_id"], "451");
+                }
+                server
+                    .send_json(
+                        FRAME,
+                        &json!({
+                            "cmd":command, "nonce":request["nonce"], "data":response,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                if event == Some(NOTIFICATION_CREATE) {
+                    server.send_json(FRAME, &json!({
+                        "cmd":"DISPATCH", "evt":NOTIFICATION_CREATE, "data":{
+                            "channel_id":"451", "message":{"id":"452","type":3,"author":{"id":"221"}}
+                        }
+                    })).await.unwrap();
+                }
+            }
+            for id in ["123", "452"] {
+                server
+                    .send_json(
+                        FRAME,
+                        &json!({
+                            "cmd":"DISPATCH", "evt":MESSAGE_UPDATE, "data":{
+                                "channel_id":"451",
+                                "message":{"id":id,"call":{"ended_timestamp":"test-timestamp"}}
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        client
+            .begin_notification_observation("220".into())
+            .await
+            .unwrap();
+        client.next_notification_observation().await.unwrap();
+        client.subscribe_call_updates().await.unwrap().unwrap();
+        assert!(client.subscribe_call_updates().await.is_none());
+        assert_eq!(
+            client.sample_call_channel().await.unwrap(),
+            Some(CallChannelSnapshot {
+                private_channel: true,
+                messages_present: true,
+                call_message_present: true,
+                call_end_time_present: true,
+                caller_in_voice: Some(true),
+            })
+        );
+        assert_eq!(
+            client.next_notification_observation().await.unwrap().event,
+            ObservedEvent::CallMessageUpdate {
+                call_present: true,
+                call_end_field_present: true,
+                call_end_time_present: true,
+            }
+        );
+        assert!(client.next_notification_observation().await.is_err());
         server.await.unwrap();
     }
 

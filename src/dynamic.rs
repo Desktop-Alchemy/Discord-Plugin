@@ -1,4 +1,4 @@
-use crate::page::{render, Canvas, Locale, View, HD_SCALE};
+use crate::page::{render, Alerts, Canvas, Locale, View, HD_SCALE};
 use crate::runtime::send;
 use anyhow::Result;
 use serde::Deserialize;
@@ -63,10 +63,19 @@ impl Request {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Presentation {
     revision: u64,
     call: Option<Uuid>,
+    ring: Option<Uuid>,
+    enable_alerts: bool,
+    voice_target: Option<Uuid>,
+}
+
+impl Presentation {
+    fn event(self) -> Option<Uuid> {
+        self.call.or(self.ring)
+    }
 }
 
 struct OpenRequest {
@@ -100,7 +109,7 @@ impl Target {
     }
 
     fn should_enter(&self, event: Uuid, now: Instant) -> bool {
-        self.frame.is_some_and(|frame| frame.call == Some(event))
+        self.frame.is_some_and(|frame| frame.event() == Some(event))
             && self.automatic.as_ref().is_none_or(
                 |open| matches!(open.state, OpenState::Accepted { renew_at } if now >= renew_at),
             )
@@ -240,7 +249,13 @@ impl Pages {
         }
         let now = Instant::now();
         view.locale = self.locale;
-        let event = view.peer.as_ref().map(|peer| peer.event);
+        let call = view.peer.as_ref().map(|peer| peer.event);
+        let ring = view.ring.as_ref().map(|ring| ring.event);
+        let event = call.or(ring);
+        let enable_alerts = view.voice.is_some()
+            && ring.is_none()
+            && matches!(view.alerts, Alerts::Available | Alerts::Failed);
+        let voice_target = view.voice_target.filter(|_| ring.is_none());
         if allow_render
             && self.latest.as_ref().is_none_or(|last| view != last.view)
             && self.render_retry_at.is_none_or(|retry_at| now >= retry_at)
@@ -252,7 +267,10 @@ impl Pages {
                         view,
                         presentation: Presentation {
                             revision: self.revision,
-                            call: event,
+                            call,
+                            ring,
+                            enable_alerts,
+                            voice_target,
                         },
                         canvas,
                     });
@@ -287,7 +305,10 @@ impl Pages {
             }
             if let Some(latest) = &self.latest {
                 if allow_render
-                    && latest.presentation.call == event
+                    && latest.presentation.call == call
+                    && latest.presentation.ring == ring
+                    && latest.presentation.enable_alerts == enable_alerts
+                    && latest.presentation.voice_target == voice_target
                     && target.pending_frame.is_none()
                     && target
                         .frame
@@ -320,7 +341,10 @@ impl Pages {
             let Some(event) = auto_event else {
                 continue;
             };
-            if target.frame.is_none_or(|frame| frame.call != Some(event)) {
+            if target
+                .frame
+                .is_none_or(|frame| frame.event() != Some(event))
+            {
                 continue;
             }
             if let Some(open) = target.automatic.as_mut() {
@@ -347,7 +371,24 @@ impl Pages {
         Ok(())
     }
 
-    pub(crate) fn call_for_action(&self, params: &Value) -> Option<Uuid> {
+    pub(crate) fn voice_for_action(&self, params: &Value) -> Option<Uuid> {
+        self.presentation_for_action(params)?.voice_target
+    }
+
+    pub(crate) fn can_open_app(&self, params: &Value) -> bool {
+        self.presentation_for_action(params).is_some()
+    }
+
+    pub(crate) fn ring_for_action(&self, params: &Value) -> Option<Uuid> {
+        self.presentation_for_action(params)?.ring
+    }
+
+    pub(crate) fn can_enable_alerts(&self, params: &Value) -> bool {
+        self.presentation_for_action(params)
+            .is_some_and(|frame| frame.enable_alerts)
+    }
+
+    fn presentation_for_action(&self, params: &Value) -> Option<Presentation> {
         if params["phase"] != "press" {
             return None;
         }
@@ -358,10 +399,7 @@ impl Pages {
             profile_id: profile_id.into(),
             page_id: page_id.into(),
         })?;
-        target
-            .frame
-            .filter(|frame| frame.revision == revision)?
-            .call
+        target.frame.filter(|frame| frame.revision == revision)
     }
 }
 
@@ -421,6 +459,9 @@ mod tests {
             Presentation {
                 revision: 4,
                 call: Some(event),
+                ring: None,
+                enable_alerts: false,
+                ..Presentation::default()
             },
         ));
         pages.pages.insert(key.clone(), target);
@@ -456,15 +497,19 @@ mod tests {
         pages.pages.values_mut().next().unwrap().frame = Some(Presentation {
             revision: 3,
             call: Some(call),
+            ring: None,
+            enable_alerts: false,
+            voice_target: Some(call),
+            ..Presentation::default()
         });
         assert_eq!(
-            pages.call_for_action(
+            pages.voice_for_action(
                 &json!({"profile_id":"a","page_id":"p","revision":3,"phase":"press"})
             ),
             Some(call)
         );
         assert!(pages
-            .call_for_action(&json!({"profile_id":"a","page_id":"p","revision":2,"phase":"press"}))
+            .voice_for_action(&json!({"profile_id":"a","page_id":"p","revision":2,"phase":"press"}))
             .is_none());
         pages.list = Some(Request {
             id: "list-2".into(),
@@ -473,7 +518,50 @@ mod tests {
         assignment["grant_revision"] = json!("new");
         pages.reply(&json!({"id":"list-2","result":{"locale":"en","pages":[assignment]}}));
         assert!(pages
-            .call_for_action(&json!({"profile_id":"a","page_id":"p","revision":3,"phase":"press"}))
+            .voice_for_action(&json!({"profile_id":"a","page_id":"p","revision":3,"phase":"press"}))
             .is_none());
+    }
+
+    #[test]
+    fn ringing_and_connected_frames_share_the_lease_but_have_different_actions() {
+        let mut pages = Pages::new(true, false);
+        pages.list = Some(Request {
+            id: "list".into(),
+            expires: Instant::now() + REQUEST_TIMEOUT,
+        });
+        pages.reply(&json!({"id":"list","result":{"locale":"en","pages":[
+            {"profile_id":"a","page_id":"p","template_id":"discord","auto_enter":true,
+             "grant_revision":"grant","layout":{"columns":5,"rows":3,"key_width":64,"key_height":64}}
+        ]}}));
+        let event = Uuid::new_v4();
+        let press =
+            |revision| json!({"profile_id":"a","page_id":"p","revision":revision,"phase":"press"});
+        pages.pages.values_mut().next().unwrap().frame = Some(Presentation {
+            revision: 3,
+            call: None,
+            ring: Some(event),
+            enable_alerts: false,
+            ..Presentation::default()
+        });
+        assert_eq!(pages.ring_for_action(&press(3)), Some(event));
+        assert!(pages.can_open_app(&press(3)));
+        assert!(!pages.can_open_app(&press(2)));
+        assert!(pages.voice_for_action(&press(3)).is_none());
+        assert!(!pages.can_enable_alerts(&press(3)));
+        pages.pages.values_mut().next().unwrap().frame = Some(Presentation {
+            revision: 4,
+            call: Some(event),
+            ring: None,
+            enable_alerts: false,
+            voice_target: Some(event),
+            ..Presentation::default()
+        });
+        assert!(pages.ring_for_action(&press(3)).is_none());
+        assert!(pages.ring_for_action(&press(4)).is_none());
+        assert_eq!(pages.voice_for_action(&press(4)), Some(event));
+        assert_eq!(
+            pages.pages.values().next().unwrap().frame.unwrap().event(),
+            Some(event)
+        );
     }
 }

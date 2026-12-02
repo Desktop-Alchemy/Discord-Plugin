@@ -1,7 +1,7 @@
 {
   "id": "dev.desktopalchemy.discord",
   "name": "Discord",
-  "version": "0.3.2",
+  "version": "0.3.10",
   "api_version": 3,
   "executable": "alchemy-discord.exe",
   "permissions": ["actions.receive", "dynamic_pages", "widgets.write"],
@@ -11,7 +11,7 @@
       "id": "discord",
       "name": "Discord",
       "adapter_ids": ["mirabox.m18"],
-      "auto_enter_description": "Show the Discord page after a private one-to-one call connects."
+      "auto_enter_description": "Show the Discord page when a one-to-one call rings (with call alerts enabled) or connects."
     }
   ],
   "actions": [
@@ -33,7 +33,34 @@
     },
     {
       "id": "hang_up",
-      "name": "Hang up active private call",
+      "name": "Leave active Discord voice",
+      "dynamic_only": true
+    },
+    {
+      "id": "enable_alerts",
+      "name": "Authorize Discord call alerts",
+      "localized_names": { "zh-CN": "启用 Discord 来电提示" },
+      "dynamic_only": true
+    },
+    {
+      "id": "open_discord",
+      "name": "Open incoming Discord call",
+      "localized_names": { "zh-CN": "打开 Discord 来电私聊" },
+      "dynamic_only": true
+    },
+    {
+      "id": "answer_call",
+      "name": "Answer Discord call",
+      "dynamic_only": true
+    },
+    {
+      "id": "decline_call",
+      "name": "Decline Discord call",
+      "dynamic_only": true
+    },
+    {
+      "id": "open_app",
+      "name": "Open Discord",
       "dynamic_only": true
     }
   ],

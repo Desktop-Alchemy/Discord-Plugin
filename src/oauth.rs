@@ -18,6 +18,8 @@ pub struct Tokens {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub revoke_pending: bool,
+    #[serde(default)]
+    pub notification_read: bool,
 }
 
 impl Drop for Tokens {
@@ -211,6 +213,10 @@ fn parse_tokens(
             .or_else(|| previous_refresh.map(str::to_owned)),
         expires_at: now.checked_add(reply.expires_in),
         revoke_pending: false,
+        notification_read: reply
+            .scope
+            .split_ascii_whitespace()
+            .any(|scope| scope == crate::rpc::NOTIFICATION_SCOPE),
     };
     if tokens.access_token.is_empty() || tokens.expires_at.is_none() || reply.expires_in == 0 {
         bail!("Discord returned unusable access token metadata");

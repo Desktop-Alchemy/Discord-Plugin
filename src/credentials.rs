@@ -55,6 +55,7 @@ pub fn read() -> Result<Option<Tokens>> {
         refresh_token: None,
         expires_at: None,
         revoke_pending: false,
+        notification_read: false,
     }))
 }
 

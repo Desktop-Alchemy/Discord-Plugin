@@ -3,7 +3,11 @@ mod calls;
 #[cfg(windows)]
 mod credentials;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 mod dynamic;
+#[cfg(windows)]
+mod incoming;
 #[cfg(windows)]
 mod page;
 #[cfg(windows)]
